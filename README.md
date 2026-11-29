@@ -28,6 +28,7 @@ A Hachimi plugin that shows your live Umamusume career and current state in Disc
 - Live Speed, Stamina, Power, Guts, and Wit stats
 - Dynamic large Trainee icon for the active costume
 - Energy and Mood on Trainee icon hover, e.g. `Energy 65/100 | Mood GOOD` (1.1.0)
+- Career shop menu detection (Trackblazer Item Shop or Grand Live Song Learning Menu) (1.2.1)
 
 **Outside career**
 
@@ -42,6 +43,7 @@ A Hachimi plugin that shows your live Umamusume career and current state in Disc
   - Gallery: character and card being viewed
   - Extra Story: episode title
 - Training stats only show during an active career and never go stale on other screens (1.2.0)
+- Trainer Name beside screen details, example: Torena | In Home Screen (1.2.2)
 
 *Per-screen extra state is best-effort: if a screen shows only its name, the current game build doesn't expose that data (or it isn't mapped and founded yet).*
 
