@@ -35,6 +35,14 @@ impl TrainingStats {
     }
 }
 
+// Non-career screens prefix the player name: "Torena | In Home Screen".
+fn screen_details_with_player(player_name: Option<&str>, details: &str) -> String {
+    match player_name {
+        Some(name) => format!("{name} | {details}"),
+        None => details.to_owned(),
+    }
+}
+
 enum RpcUpdate<'a> {
     Set(activity::Activity<'a>),
 }
@@ -102,6 +110,10 @@ fn start_rpc_worker() -> Result<(), String> {
                                 details,
                                 state,
                             } => {
+                                let details = screen_details_with_player(
+                                    telemetry::player_name().as_deref(),
+                                    details,
+                                );
                                 let mut activity = activity::Activity::new()
                                     .name(title)
                                     .activity_type(activity::ActivityType::Playing)
@@ -114,11 +126,15 @@ fn start_rpc_worker() -> Result<(), String> {
                             telemetry::GameSnapshot::Unavailable => {
                                 // Keep a placeholder activity so the game's own
                                 // Discord Rich Presence never takes over the slot.
-                                RpcUpdate::Set(
-                                    activity::Activity::new()
-                                        .name("Umamusume")
-                                        .activity_type(activity::ActivityType::Playing),
-                                )
+                                // The trainer name rides on the details line when
+                                // it is available.
+                                let mut activity = activity::Activity::new()
+                                    .name("Umamusume")
+                                    .activity_type(activity::ActivityType::Playing);
+                                if let Some(name) = telemetry::player_name() {
+                                    activity = activity.details(name);
+                                }
+                                RpcUpdate::Set(activity)
                             }
                         };
 
@@ -310,6 +326,22 @@ mod tests {
         assert_eq!(telemetry.discord_details(), "Make a New Track Scenario");
         assert_eq!(telemetry.discord_state(), "Buying Items");
         assert_eq!(telemetry.discord_large_text(), "Energy 65/100 | Mood NORMAL");
+    }
+
+    #[test]
+    fn test_screen_details_prefix_player_name() {
+        assert_eq!(
+            screen_details_with_player(Some("Torena"), "In Home Screen"),
+            "Torena | In Home Screen"
+        );
+        assert_eq!(
+            screen_details_with_player(Some("Torena"), "Reading Story"),
+            "Torena | Reading Story"
+        );
+        assert_eq!(
+            screen_details_with_player(None, "In Home Screen"),
+            "In Home Screen"
+        );
     }
 
     #[test]

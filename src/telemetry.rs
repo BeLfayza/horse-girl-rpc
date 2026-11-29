@@ -20,6 +20,8 @@ const READ_STATUS_AVAILABLE: u8 = 2;
 const READ_STATUS_ERROR: u8 = 3;
 
 static ICON_TELEMETRY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+static PLAYER_NAME_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+static PLAYER_NAME: Mutex<Option<String>> = Mutex::new(None);
 static LAST_PROBE_VIEW_ID: AtomicI32 = AtomicI32::new(i32::MIN);
 
 type Il2CppRuntimeInvokeFn = unsafe extern "C" fn(
@@ -143,6 +145,7 @@ struct TelemetryRuntime {
     icon: Option<IconTelemetryRuntime>,
     screen_content: Option<ScreenContentRuntime>,
     screen_extras: Option<ScreenExtrasRuntime>,
+    player_name: Option<PlayerNameRuntime>,
 }
 
 // Resolves SceneManager lazily at init but tolerates absence, so a game update
@@ -238,6 +241,122 @@ struct ScreenExtrasRuntime {
     get_circle_data: usize,
     get_circle_name: usize,
 }
+
+// Player/trainer name. WorkDataManager.UserData.UserName is an ObscuredString,
+// so the value must be decrypted before it can be read.
+struct PlayerNameRuntime {
+    get_user_data: usize,
+    get_user_name: usize,
+    obscured_get_decrypted: usize,
+}
+
+impl PlayerNameRuntime {
+    fn resolve(
+        api: &HachimiApi,
+        image: *const c_void,
+        work_data_manager_class: usize,
+    ) -> Result<Self, String> {
+        let work_user_data_class = require_class(api, image, c"Gallop", c"WorkUserData")?;
+
+        // ObscuredString is defined in Plugins.dll, not umamusume.dll, so the
+        // class must be resolved from that assembly's image. Fall back to the
+        // main image if the assembly lookup fails.
+        let plugins_image = unsafe { (api.il2cpp_get_assembly_image)(c"Plugins.dll".as_ptr()) };
+        let obscured_image = if plugins_image.is_null() {
+            image
+        } else {
+            plugins_image
+        };
+        let obscured_string_class = require_class(
+            api,
+            obscured_image,
+            c"CodeStage.AntiCheat.ObscuredTypes",
+            c"ObscuredString",
+        )?;
+
+        Ok(Self {
+            get_user_data: require_method(
+                api,
+                work_data_manager_class,
+                c"get_UserData",
+                0,
+                "Gallop.WorkDataManager.get_UserData",
+            )?,
+            get_user_name: require_method(
+                api,
+                work_user_data_class,
+                c"get_UserName",
+                0,
+                "Gallop.WorkUserData.get_UserName",
+            )?,
+            obscured_get_decrypted: require_method(
+                api,
+                obscured_string_class,
+                c"GetDecrypted",
+                0,
+                "CodeStage.AntiCheat.ObscuredTypes.ObscuredString.GetDecrypted",
+            )
+            .or_else(|_| {
+                require_method(
+                    api,
+                    obscured_string_class,
+                    c"ToString",
+                    0,
+                    "CodeStage.AntiCheat.ObscuredTypes.ObscuredString.ToString",
+                )
+            })?,
+        })
+    }
+
+    fn read(&self, runtime: &TelemetryRuntime, api: &HachimiApi) -> Result<String, String> {
+        let work_data_manager = unsafe {
+            (api.il2cpp_get_singleton_like_instance)(
+                runtime.work_data_manager_class as *mut c_void
+            )
+        };
+        if work_data_manager.is_null() {
+            return Err("WorkDataManager singleton is unavailable".to_owned());
+        }
+
+        let user_data = runtime.invoke_object(
+            self.get_user_data,
+            work_data_manager,
+            &mut [],
+            "WorkDataManager.get_UserData",
+        )?;
+        if user_data.is_null() {
+            return Err("WorkDataManager.get_UserData returned null".to_owned());
+        }
+
+        let obscured_name = runtime.invoke_object(
+            self.get_user_name,
+            user_data,
+            &mut [],
+            "WorkUserData.get_UserName",
+        )?;
+        if obscured_name.is_null() {
+            return Err("WorkUserData.get_UserName returned null".to_owned());
+        }
+
+        let name_object = runtime.invoke_object(
+            self.obscured_get_decrypted,
+            obscured_name,
+            &mut [],
+            "ObscuredString.GetDecrypted",
+        )?;
+        if name_object.is_null() {
+            return Err("ObscuredString.GetDecrypted returned null".to_owned());
+        }
+
+        let name = il2cpp_string_to_rust(api, name_object, "player name")?;
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err("player name is empty".to_owned());
+        }
+        Ok(name)
+    }
+}
+
 impl TelemetryRuntime {
     fn resolve(api: &HachimiApi) -> Result<Self, String> {
         let runtime_invoke_pointer =
@@ -449,6 +568,17 @@ impl TelemetryRuntime {
                     None
                 }
             },
+            // Player name is optional: a missing chain only drops the name from
+            // the RPC, never the rest of the activity.
+            player_name: match PlayerNameRuntime::resolve(api, image, work_data_manager_class) {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    hachimi::log_warn(format!(
+                        "Player name detection is unavailable; RPC omits the name: {error}"
+                    ));
+                    None
+                }
+            },
         })
     }
 
@@ -482,6 +612,7 @@ impl TelemetryRuntime {
             && matches!(view_id, Some(id) if (1100..=1400).contains(&id) || is_shop_view(id));
 
         if !in_career {
+            self.refresh_player_name(api);
             return Ok(describe_screen(view_id, api));
         }
 
@@ -642,6 +773,32 @@ impl TelemetryRuntime {
             mood,
             shop_state: shop_state(view_id),
         }))
+    }
+
+    // Caches the decrypted trainer name for the RPC worker. Failures keep the
+    // last good value, so a transient read error never blanks the name.
+    fn refresh_player_name(&self, api: &HachimiApi) {
+        let runtime = match self.player_name.as_ref() {
+            Some(runtime) => runtime,
+            None => return,
+        };
+
+        match runtime.read(self, api) {
+            Ok(name) => {
+                PLAYER_NAME_ERROR_REPORTED.store(false, Ordering::Release);
+                match PLAYER_NAME.lock() {
+                    Ok(mut cached) => *cached = Some(name),
+                    Err(poisoned) => *poisoned.into_inner() = Some(name),
+                }
+            }
+            Err(error) => {
+                if !PLAYER_NAME_ERROR_REPORTED.swap(true, Ordering::AcqRel) {
+                    hachimi::log_warn(format!(
+                        "Player name is unavailable; RPC omits the name: {error}"
+                    ));
+                }
+            }
+        }
     }
 
     fn invoke(
@@ -2545,6 +2702,14 @@ pub fn start_sampler() -> Result<(), String> {
 pub fn snapshot() -> GameSnapshot {
     match LATEST.lock() {
         Ok(latest) => latest.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+// Last successfully decrypted trainer name, if the telemetry chain resolved.
+pub(crate) fn player_name() -> Option<String> {
+    match PLAYER_NAME.lock() {
+        Ok(name) => name.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
