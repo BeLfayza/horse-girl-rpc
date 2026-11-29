@@ -1,5 +1,5 @@
 use crate::TrainingStats;
-use crate::hachimi::{self, HachimiApi};
+use crate::hachimi::{self, HachimiApi, Il2CppGetFieldValueFn};
 use std::ffi::{CStr, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -23,6 +23,7 @@ static ICON_TELEMETRY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 static PLAYER_NAME_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 static PLAYER_NAME: Mutex<Option<String>> = Mutex::new(None);
 static LAST_PROBE_VIEW_ID: AtomicI32 = AtomicI32::new(i32::MIN);
+static LAST_STORY_PROBE: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
 type Il2CppRuntimeInvokeFn = unsafe extern "C" fn(
     method: *const c_void,
@@ -155,6 +156,7 @@ struct ScreenRuntime {
     scene_manager_class: usize,
     get_current_scene_id: usize,
     get_current_view_id: usize,
+    get_current_view_controller: Option<usize>,
 }
 
 struct IconTelemetryRuntime {
@@ -201,12 +203,42 @@ struct ScreenContentRuntime {
     get_master_chara_data: usize,
     get_chara: usize,
     get_chara_name: usize,
+    // Optional story titles: a missing getter only drops the title suffix.
+    main_story_title_getter: Option<usize>,
+    main_story_story_id_field: Option<usize>,
+    get_story_title_text: Option<usize>,
+    chara_story_title_getter: Option<usize>,
+    // Optional extra/event playback details (series name + episode number).
+    story_event_id_field: Option<usize>,
+    story_event_episode_index_field: Option<usize>,
+    story_extra_temp_data_field: Option<usize>,
+    current_extra_story_data_field: Option<usize>,
+    story_extra_id_field: Option<usize>,
+    story_extra_episode_index_field: Option<usize>,
+    get_story_extra_story_title: Option<usize>,
+    wowk_extra_model_field: Option<usize>,
+    get_story_model_title: Option<usize>,
+    get_extra_story_data: Option<usize>,
+    get_extra_model: Option<usize>,
+    // Extra Story category/screen from SceneManager -> EpisodeExtraViewController._model.
+    episode_extra_model_field: Option<usize>,
+    get_extra_category: Option<usize>,
+    get_extra_screen_type: Option<usize>,
+    // StoryManager.StoryId is the story currently playing; 0 while idle. It is
+    // what separates a real playback from the sticky TempData story pointers.
+    story_manager_class: Option<usize>,
+    get_story_id: Option<usize>,
+    // Raw Id/StoryId1 of the extra/event master rows, used by the diagnostic
+    // probe only.
+    story_extra_record_id_field: Option<usize>,
+    story_extra_story_id1_field: Option<usize>,
+    story_event_record_id_field: Option<usize>,
+    story_event_story_id1_field: Option<usize>,
 }
 
-// Per-screen Discord state enrichment. Each screen's group is resolved
-// independently and soft-fails, so a missing class/field on one screen never
-// drops the others or aborts init. Everything here hangs off WorkDataManager /
-// TempData, so it is all readable every second without touching the UI.
+// Per-screen Discord state enrichment. Resolution is fail-soft: a missing
+// class/field disables this whole optional group but never aborts init. Story
+// playback state lives in ScreenContentRuntime, which resolves independently.
 struct ScreenExtrasRuntime {
     // StoryEvent: point total (WorkStoryEventData.get_EventPt()).
     get_story_event_data: usize,
@@ -231,12 +263,6 @@ struct ScreenExtrasRuntime {
     get_gallery_character: usize,
     get_gallery_chara_id: usize,
     get_gallery_card_id: usize,
-    // Extra story: title of the episode being played. TempData.StoryExtraData
-    // (field) -> CurrentMasterStoryData (interface, concrete type resolved here).
-    temp_data_class: usize,
-    story_extra_data_field: usize,
-    current_extra_story_data_field: usize,
-    extra_story_title_getter: usize,
     // Circle: name.
     get_circle_data: usize,
     get_circle_name: usize,
@@ -1178,12 +1204,44 @@ impl ScreenRuntime {
             0,
             "SceneManager.GetCurrentSceneId",
         )?;
+        let get_current_view_controller = require_method(
+            api,
+            scene_manager_class,
+            c"GetCurrentViewController",
+            0,
+            "SceneManager.GetCurrentViewController",
+        )
+        .ok();
 
         Ok(Self {
             scene_manager_class,
             get_current_scene_id,
             get_current_view_id,
+            get_current_view_controller,
         })
+    }
+
+    fn current_view_controller(
+        &self,
+        telemetry: &TelemetryRuntime,
+        api: &HachimiApi,
+    ) -> Option<*mut c_void> {
+        let get_current_view_controller = self.get_current_view_controller?;
+        let scene_manager = unsafe {
+            (api.il2cpp_get_singleton_like_instance)(self.scene_manager_class as *mut c_void)
+        };
+        if scene_manager.is_null() {
+            return None;
+        }
+
+        telemetry
+            .invoke_object(
+                get_current_view_controller,
+                scene_manager,
+                &mut [],
+                "SceneManager.GetCurrentViewController",
+            )
+            .ok()
     }
 
     // None = not a recognized screen. Some(view_id) = recognized, caller decides
@@ -1259,7 +1317,7 @@ pub(crate) fn screen_details(view_id: i32) -> Option<&'static str> {
     let details = match view_id {
         100 | 101 => "In Home Screen",
         1400 => "Enhancing...",
-        3000 => "Reading Story",
+        3000 | 3400 | 3410 => "Reading Story",
         400 | 401 => "In Race Screen",
         300 => "Scouting...",
         200 => "Watching Live",
@@ -1402,6 +1460,44 @@ impl ScreenContentRuntime {
             Ok(class) => class,
             Err(_) => return failure("nested class MasterCharaData.CharaData"),
         };
+
+        // Optional title/extra-story lookups. Each is resolved independently:
+        // a renamed class or field only drops that suffix, never story detection.
+        let story_util_class = require_class(api, image, c"Gallop", c"StoryUtil").ok();
+        let story_extra_temp_data_class = require_nested_class(
+            api,
+            temp_data_class,
+            c"StoryExtraTempData",
+            "Gallop.TempData.StoryExtraTempData",
+        )
+        .ok();
+        let master_story_extra_story_data_class =
+            require_class(api, image, c"Gallop", c"MasterStoryExtraStoryData").ok();
+        let story_extra_story_row_class = master_story_extra_story_data_class.and_then(|class| {
+            require_nested_class(
+                api,
+                class,
+                c"StoryExtraStoryData",
+                "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData",
+            )
+            .ok()
+        });
+        let work_extra_story_data_class =
+            require_class(api, image, c"Gallop", c"WorkExtraStoryData").ok();
+        let story_model_base_class = work_extra_story_data_class.and_then(|class| {
+            require_nested_class(
+                api,
+                class,
+                c"StoryModelBase",
+                "Gallop.WorkExtraStoryData.StoryModelBase",
+            )
+            .ok()
+        });
+        let episode_extra_controller_class =
+            require_class(api, image, c"Gallop", c"EpisodeExtraViewController").ok();
+        let episode_extra_model_class =
+            require_class(api, image, c"Gallop", c"EpisodeExtraModel").ok();
+        let story_manager_class = require_class(api, image, c"Gallop", c"StoryManager").ok();
 
         // Field lookups use the optional field APIs; bail out if absent.
         if api.il2cpp_get_field_from_name.is_none() {
@@ -1585,27 +1681,219 @@ impl ScreenContentRuntime {
                 Ok(method) => method,
                 Err(_) => return failure("method CharaData.get_Name"),
             },
+            // Optional title fields. None simply means no suffix.
+            main_story_title_getter: require_method(
+                api,
+                main_story_data_class,
+                c"get_StoryNumberTitle",
+                0,
+                "Gallop.MasterMainStoryData.MainStoryData.get_StoryNumberTitle",
+            )
+            .ok(),
+            main_story_story_id_field: require_field(
+                api,
+                main_story_data_class,
+                c"StoryId1",
+                "Gallop.MasterMainStoryData.MainStoryData.StoryId1",
+            )
+            .ok(),
+            get_story_title_text: story_util_class.and_then(|class| {
+                require_method(
+                    api,
+                    class,
+                    c"GetStoryTitleText",
+                    1,
+                    "Gallop.StoryUtil.GetStoryTitleText",
+                )
+                .ok()
+            }),
+            chara_story_title_getter: require_method(
+                api,
+                chara_story_data_class,
+                c"get_Title",
+                0,
+                "Gallop.MasterCharaStoryData.CharaStoryData.get_Title",
+            )
+            .ok(),
+            story_event_id_field: require_field(
+                api,
+                master_story_event_story_row_class,
+                c"StoryEventId",
+                "Gallop.MasterStoryEventStoryData.StoryEventStoryData.StoryEventId",
+            )
+            .ok(),
+            story_event_episode_index_field: require_field(
+                api,
+                master_story_event_story_row_class,
+                c"EpisodeIndexId",
+                "Gallop.MasterStoryEventStoryData.StoryEventStoryData.EpisodeIndexId",
+            )
+            .ok(),
+            story_extra_temp_data_field: require_field(
+                api,
+                temp_data_class,
+                c"StoryExtraData",
+                "Gallop.TempData.StoryExtraData",
+            )
+            .ok(),
+            current_extra_story_data_field: story_extra_temp_data_class.and_then(|class| {
+                require_field(
+                    api,
+                    class,
+                    c"CurrentMasterStoryData",
+                    "Gallop.TempData.StoryExtraTempData.CurrentMasterStoryData",
+                )
+                .ok()
+            }),
+            story_extra_id_field: story_extra_story_row_class.and_then(|class| {
+                require_field(
+                    api,
+                    class,
+                    c"StoryExtraId",
+                    "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData.StoryExtraId",
+                )
+                .ok()
+            }),
+            story_extra_episode_index_field: story_extra_story_row_class.and_then(|class| {
+                require_field(
+                    api,
+                    class,
+                    c"EpisodeIndexId",
+                    "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData.EpisodeIndexId",
+                )
+                .ok()
+            }),
+            get_story_extra_story_title: story_extra_story_row_class.and_then(|class| {
+                require_method(
+                    api,
+                    class,
+                    c"get_Title",
+                    0,
+                    "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData.get_Title",
+                )
+                .ok()
+            }),
+            wowk_extra_model_field: story_extra_temp_data_class.and_then(|class| {
+                require_field(
+                    api,
+                    class,
+                    c"WowkExtraModel",
+                    "Gallop.TempData.StoryExtraTempData.WowkExtraModel",
+                )
+                .ok()
+            }),
+            get_story_model_title: story_model_base_class.and_then(|class| {
+                require_method(
+                    api,
+                    class,
+                    c"GetStoryTitle",
+                    1,
+                    "Gallop.WorkExtraStoryData.StoryModelBase.GetStoryTitle",
+                )
+                .ok()
+            }),
+            get_extra_story_data: require_method(
+                api,
+                work_data_manager_class,
+                c"get_ExtraStoryData",
+                0,
+                "Gallop.WorkDataManager.get_ExtraStoryData",
+            )
+            .ok(),
+            get_extra_model: work_extra_story_data_class.and_then(|class| {
+                require_method(
+                    api,
+                    class,
+                    c"get_ExtraModel",
+                    0,
+                    "Gallop.WorkExtraStoryData.get_ExtraModel",
+                )
+                .ok()
+            }),
+            episode_extra_model_field: episode_extra_controller_class.and_then(|class| {
+                require_field(
+                    api,
+                    class,
+                    c"_model",
+                    "Gallop.EpisodeExtraViewController._model",
+                )
+                .ok()
+            }),
+            get_extra_category: episode_extra_model_class.and_then(|class| {
+                require_method(
+                    api,
+                    class,
+                    c"get_CurrentCategory",
+                    0,
+                    "Gallop.EpisodeExtraModel.get_CurrentCategory",
+                )
+                .ok()
+            }),
+            get_extra_screen_type: episode_extra_model_class.and_then(|class| {
+                require_method(
+                    api,
+                    class,
+                    c"get_CurrentScreenType",
+                    0,
+                    "Gallop.EpisodeExtraModel.get_CurrentScreenType",
+                )
+                .ok()
+            }),
+            story_manager_class,
+            get_story_id: story_manager_class.and_then(|class| {
+                require_method(
+                    api,
+                    class,
+                    c"get_StoryId",
+                    0,
+                    "Gallop.StoryManager.get_StoryId",
+                )
+                .ok()
+            }),
+            story_extra_record_id_field: story_extra_story_row_class.and_then(|class| {
+                require_field(
+                    api,
+                    class,
+                    c"Id",
+                    "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData.Id",
+                )
+                .ok()
+            }),
+            story_extra_story_id1_field: story_extra_story_row_class.and_then(|class| {
+                require_field(
+                    api,
+                    class,
+                    c"StoryId1",
+                    "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData.StoryId1",
+                )
+                .ok()
+            }),
+            story_event_record_id_field: require_field(
+                api,
+                master_story_event_story_row_class,
+                c"Id",
+                "Gallop.MasterStoryEventStoryData.StoryEventStoryData.Id",
+            )
+            .ok(),
+            story_event_story_id1_field: require_field(
+                api,
+                master_story_event_story_row_class,
+                c"StoryId1",
+                "Gallop.MasterStoryEventStoryData.StoryEventStoryData.StoryId1",
+            )
+            .ok(),
         })
     }
 }
 
 impl ScreenExtrasRuntime {
-    // Returns None when a screen's group is missing; groups fail independently so
-    // one bad class never drops the others.
+    // Returns None when any required lookup is missing; this only disables the
+    // optional extras group, never the core RPC or story detection.
     fn resolve(
         api: &HachimiApi,
         image: *const c_void,
         work_data_manager_class: usize,
     ) -> Option<Self> {
-        let temp_data_class = match require_class(api, image, c"Gallop", c"TempData") {
-            Ok(class) => class,
-            Err(_) => {
-                hachimi::log_warn(
-                    "Per-screen state lookup is unavailable at 'class TempData'; continuing without it",
-                );
-                return None;
-            }
-        };
         let failure = |step: &str| -> Option<Self> {
             hachimi::log_warn(format!(
                 "Per-screen state lookup is unavailable at '{step}'; continuing without it"
@@ -1745,14 +2033,9 @@ impl ScreenExtrasRuntime {
             Ok(method) => method,
             Err(_) => return failure("method TeamStadiumInfo.get_TeamStadiumUser"),
         };
-        let team_stadium_user_class = match require_nested_class(
-            api,
-            team_stadium_info_class,
-            c"TeamStadiumUser",
-            "Gallop.TeamStadiumInfo.TeamStadiumUser",
-        ) {
+        let team_stadium_user_class = match require_class(api, image, c"Gallop", c"TeamStadiumUser") {
             Ok(class) => class,
-            Err(_) => return failure("nested class TeamStadiumInfo.TeamStadiumUser"),
+            Err(_) => return failure("class TeamStadiumUser"),
         };
         let team_stadium_user_best_point_field = match require_field(
             api,
@@ -1875,64 +2158,6 @@ impl ScreenExtrasRuntime {
             Err(_) => return failure("method WorkGalleryModeCharaData.get_CardId"),
         };
 
-        // Extra story title. TempData.StoryExtraData (field) holds a
-        // CurrentMasterStoryData whose concrete type exposes get_Title().
-        let extra_story_data_class = match require_class(
-            api,
-            image,
-            c"Gallop",
-            c"MasterStoryExtraStoryData",
-        ) {
-            Ok(class) => class,
-            Err(_) => return failure("class MasterStoryExtraStoryData"),
-        };
-        let extra_story_row_class = match require_nested_class(
-            api,
-            extra_story_data_class,
-            c"StoryExtraStoryData",
-            "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData",
-        ) {
-            Ok(class) => class,
-            Err(_) => return failure("nested class MasterStoryExtraStoryData.StoryExtraStoryData"),
-        };
-        let extra_story_temp_data_class = match require_nested_class(
-            api,
-            temp_data_class,
-            c"StoryExtraTempData",
-            "Gallop.TempData.StoryExtraTempData",
-        ) {
-            Ok(class) => class,
-            Err(_) => return failure("nested class TempData.StoryExtraTempData"),
-        };
-        let story_extra_data_field = match require_field(
-            api,
-            temp_data_class,
-            c"StoryExtraData",
-            "Gallop.TempData.StoryExtraData",
-        ) {
-            Ok(field) => field,
-            Err(_) => return failure("field TempData.StoryExtraData"),
-        };
-        let current_extra_story_data_field = match require_field(
-            api,
-            extra_story_temp_data_class,
-            c"CurrentMasterStoryData",
-            "Gallop.TempData.StoryExtraTempData.CurrentMasterStoryData",
-        ) {
-            Ok(field) => field,
-            Err(_) => return failure("field StoryExtraTempData.CurrentMasterStoryData"),
-        };
-        let extra_story_title_getter = match require_method(
-            api,
-            extra_story_row_class,
-            c"get_Title",
-            0,
-            "Gallop.MasterStoryExtraStoryData.StoryExtraStoryData.get_Title",
-        ) {
-            Ok(method) => method,
-            Err(_) => return failure("method StoryExtraStoryData.get_Title"),
-        };
-
         // Circle name.
         let get_circle_data = match require_method(
             api,
@@ -1979,21 +2204,121 @@ impl ScreenExtrasRuntime {
             get_gallery_character,
             get_gallery_chara_id,
             get_gallery_card_id,
-            temp_data_class,
-            story_extra_data_field,
-            current_extra_story_data_field,
-            extra_story_title_getter,
             get_circle_data,
             get_circle_name,
         })
     }
 }
 
+// Appends a story title to the base label, keeping the base when no title is
+// available so the RPC never loses the episode line.
+fn with_story_title(base: String, title: Option<String>) -> String {
+    match title {
+        Some(title) => format!("{base} | {title}"),
+        None => base,
+    }
+}
+
+// Builds "{Series} Episode {n} | {Title}" from optional parts.
+fn compose_story_state(
+    series: Option<String>,
+    episode: Option<i32>,
+    title: Option<String>,
+) -> Option<String> {
+    let series = series
+        .map(|series| series.trim().to_owned())
+        .filter(|series| !series.is_empty());
+    let episode = episode.filter(|episode| *episode > 0);
+    let title = title
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty());
+
+    let mut base = String::new();
+    if let Some(series) = &series {
+        base.push_str(series);
+    }
+    if let Some(episode) = episode {
+        if !base.is_empty() {
+            base.push(' ');
+        }
+        base.push_str(&format!("Episode {episode}"));
+    }
+
+    match (base.is_empty(), title) {
+        (false, Some(title)) => Some(format!("{base} | {title}")),
+        (false, None) => Some(base),
+        (true, Some(title)) => Some(title),
+        (true, None) => None,
+    }
+}
+
+fn read_invoked_string(
+    runtime: &TelemetryRuntime,
+    api: &HachimiApi,
+    method: usize,
+    object: *mut c_void,
+    operation: &'static str,
+) -> Option<String> {
+    let string_object = runtime
+        .invoke_object(method, object, &mut [], operation)
+        .ok()?;
+    if string_object.is_null() {
+        return None;
+    }
+
+    let value = il2cpp_string_to_rust(api, string_object, operation).ok()?;
+    let value = value.trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn main_story_title(
+    runtime: &TelemetryRuntime,
+    content: &ScreenContentRuntime,
+    api: &HachimiApi,
+    main_story: *mut c_void,
+    story_id: i32,
+) -> Option<String> {
+    // Prefer the row's own title accessor.
+    if let Some(getter) = content.main_story_title_getter {
+        if let Some(title) = read_invoked_string(
+            runtime,
+            api,
+            getter,
+            main_story,
+            "MasterMainStoryData.MainStoryData.get_StoryNumberTitle",
+        ) {
+            return Some(title);
+        }
+    }
+
+    // Fallback: the game's generic story-title resolver for the first story id.
+    if let (Some(getter), true) = (content.get_story_title_text, story_id > 0) {
+        let mut id_argument = story_id;
+        let mut params = [(&mut id_argument as *mut i32).cast::<c_void>()];
+        if let Ok(title_object) = runtime.invoke(
+            getter,
+            ptr::null_mut(),
+            &mut params,
+            "StoryUtil.GetStoryTitleText",
+        ) {
+            if !title_object.is_null() {
+                if let Ok(title) = il2cpp_string_to_rust(api, title_object, "main story title") {
+                    let title = title.trim().to_owned();
+                    if !title.is_empty() {
+                        return Some(title);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 // Reads the currently-playing Main Story from TempData (a Singleton, so
-// reachable): "Chapter {PartId} Episode {EpisodeIndex}". Character and extra
-// stories need additional master-data chains and are not resolved here; they
-// fall through to the underlying screen. Returns None when no main story is
-// playing or any link in the chain is unavailable.
+// reachable): "Chapter {PartId} Episode {EpisodeIndex} | {Title}". Character
+// stories resolve their own "{CharaName} Episode {n} | {Title}". Returns None
+// when no main/character story is playing or a link in the chain is missing.
 fn fetch_story_state(api: &HachimiApi) -> Option<String> {
     let runtime = RUNTIME.get()?;
     let content = runtime.screen_content.as_ref()?;
@@ -2043,6 +2368,7 @@ fn fetch_story_state(api: &HachimiApi) -> Option<String> {
 
         let mut part_id = 0_i32;
         let mut episode_index = 0_i32;
+        let mut story_id = 0_i32;
         unsafe {
             get_field_value(
                 main_story,
@@ -2054,9 +2380,18 @@ fn fetch_story_state(api: &HachimiApi) -> Option<String> {
                 content.main_story_episode_index_field as *mut c_void,
                 (&mut episode_index as *mut i32).cast::<c_void>(),
             );
+            if let Some(field) = content.main_story_story_id_field {
+                get_field_value(
+                    main_story,
+                    field as *mut c_void,
+                    (&mut story_id as *mut i32).cast::<c_void>(),
+                );
+            }
         }
         return if part_id > 0 && episode_index > 0 {
-            Some(format!("Chapter {part_id} Episode {episode_index}"))
+            let base = format!("Chapter {part_id} Episode {episode_index}");
+            let title = main_story_title(runtime, content, api, main_story, story_id);
+            Some(with_story_title(base, title))
         } else {
             None
         };
@@ -2135,6 +2470,16 @@ fn fetch_story_state(api: &HachimiApi) -> Option<String> {
         return None;
     }
 
+    let story_title = content.chara_story_title_getter.and_then(|getter| {
+        read_invoked_string(
+            runtime,
+            api,
+            getter,
+            chara_story,
+            "MasterCharaStoryData.CharaStoryData.get_Title",
+        )
+    });
+
     let master_charas = runtime.invoke_object(
         content.get_master_chara_data,
         master_data_manager,
@@ -2172,7 +2517,10 @@ fn fetch_story_state(api: &HachimiApi) -> Option<String> {
         return None;
     }
 
-    Some(format!("{chara_name} Episode {episode_index}"))
+    Some(with_story_title(
+        format!("{chara_name} Episode {episode_index}"),
+        story_title,
+    ))
 }
 
 fn describe_screen(view_id: Option<i32>, api: &HachimiApi) -> GameSnapshot {
@@ -2213,17 +2561,19 @@ fn describe_screen(view_id: Option<i32>, api: &HachimiApi) -> GameSnapshot {
 // State line per screen, each backed by its own reachable chain. Returns None
 // where the game exposes nothing usable.
 fn screen_state(view_id: i32, api: &HachimiApi) -> Option<String> {
+    if matches!(view_id, 3000 | 3400 | 3410 | 8100..=8102) {
+        probe_story_context(api, view_id);
+    }
+
     match view_id {
-        // Prefer the hub's live event id, then the event points.
-        8100 | 8101 | 8102 => {
-            fetch_story_event_name(api)
-                .or_else(|| fetch_event_story_playback_title(api))
-                .or_else(|| fetch_event_points(api))
-        }
+        // Prefer active story playback, then the hub's live event id, then points.
+        8100 | 8101 | 8102 => story_playback_state(api)
+            .or_else(|| fetch_story_event_name(api))
+            .or_else(|| fetch_event_points(api)),
         5900..=5902 => fetch_champions_state(api),
         4000..=4090 => fetch_team_stadium_state(api),
         5225 => fetch_gallery_state(api),
-        3400 | 3410 => fetch_extra_story_title(api),
+        3000 | 3400 | 3410 => story_playback_state(api),
         5800 | 5810 => fetch_circle_name(api),
         _ => None,
     }
@@ -2288,66 +2638,6 @@ fn fetch_story_event_name(api: &HachimiApi) -> Option<String> {
         None
     } else {
         Some(name)
-    }
-}
-
-// Title of the event story currently playing, read from TempData's playback
-// state: TempData.StoryEventData.CurrentMasterStoryEventStoryData.get_Title().
-// Only populated while an event story is actively open.
-fn fetch_event_story_playback_title(api: &HachimiApi) -> Option<String> {
-    const OP: &str = "event story playback title";
-    let runtime = RUNTIME.get()?;
-    let content = runtime.screen_content.as_ref()?;
-    let get_field_value = api.il2cpp_get_field_value?;
-
-    let temp_data = unsafe {
-        (api.il2cpp_get_singleton_like_instance)(content.temp_data_class as *mut c_void)
-    };
-    if temp_data.is_null() {
-        return None;
-    }
-
-    let mut event_temp: *mut c_void = ptr::null_mut();
-    unsafe {
-        get_field_value(
-            temp_data,
-            content.story_event_temp_data_field as *mut c_void,
-            (&mut event_temp as *mut *mut c_void).cast::<c_void>(),
-        );
-    }
-    if event_temp.is_null() {
-        return None;
-    }
-
-    let mut current_story: *mut c_void = ptr::null_mut();
-    unsafe {
-        get_field_value(
-            event_temp,
-            content.current_story_event_story_field as *mut c_void,
-            (&mut current_story as *mut *mut c_void).cast::<c_void>(),
-        );
-    }
-    if current_story.is_null() {
-        return None;
-    }
-
-    let title_object = runtime
-        .invoke_object(
-            content.get_story_event_story_title,
-            current_story,
-            &mut [],
-            "MasterStoryEventStoryData.StoryEventStoryData.get_Title",
-        )
-        .ok()?;
-    if title_object.is_null() {
-        return None;
-    }
-
-    let title = il2cpp_string_to_rust(api, title_object, OP).ok()?;
-    if title.trim().is_empty() {
-        None
-    } else {
-        Some(title)
     }
 }
 
@@ -2548,38 +2838,249 @@ fn fetch_gallery_state(api: &HachimiApi) -> Option<String> {
     Some(format!("Viewing character {chara_id} card {card_id}"))
 }
 
-fn fetch_extra_story_title(api: &HachimiApi) -> Option<String> {
-    const OP: &str = "extra story title";
+fn read_field_i32(
+    get_field_value: Il2CppGetFieldValueFn,
+    object: *mut c_void,
+    field: usize,
+) -> i32 {
+    let mut value = 0_i32;
+    unsafe {
+        get_field_value(
+            object,
+            field as *mut c_void,
+            (&mut value as *mut i32).cast::<c_void>(),
+        );
+    }
+    value
+}
+
+// Extra Story controller state for ViewId 3400/3410: (ScreenType, category).
+// ScreenType: Top = 0, Part = 1, Story = 2.
+// Category: None = 0, StoryEvent = 1, Anniversary = 2.
+fn extra_story_screen(api: &HachimiApi) -> Option<(i32, i32)> {
     let runtime = RUNTIME.get()?;
-    let extras = runtime.screen_extras.as_ref()?;
+    let content = runtime.screen_content.as_ref()?;
+    let screen = runtime.screen.as_ref()?;
+    let get_field_value = api.il2cpp_get_field_value?;
+
+    let controller = screen.current_view_controller(runtime, api)?;
+    if controller.is_null() {
+        return None;
+    }
+
+    let model_field = content.episode_extra_model_field?;
+    let mut model: *mut c_void = ptr::null_mut();
+    unsafe {
+        get_field_value(
+            controller,
+            model_field as *mut c_void,
+            (&mut model as *mut *mut c_void).cast::<c_void>(),
+        );
+    }
+    if model.is_null() {
+        return None;
+    }
+
+    let screen_type = content.get_extra_screen_type.and_then(|getter| {
+        runtime
+            .invoke_i32(api, getter, model, "EpisodeExtraModel.get_CurrentScreenType")
+            .ok()
+    })?;
+    let category = content.get_extra_category.and_then(|getter| {
+        runtime
+            .invoke_i32(api, getter, model, "EpisodeExtraModel.get_CurrentCategory")
+            .ok()
+    })?;
+
+    Some((screen_type, category))
+}
+
+// StoryManager.StoryId is the story the game is currently playing. Some(0)
+// means idle; None means the lookup is unavailable on this build.
+fn current_story_id(api: &HachimiApi) -> Option<i32> {
+    let runtime = RUNTIME.get()?;
+    let content = runtime.screen_content.as_ref()?;
+    let class = content.story_manager_class?;
+    let getter = content.get_story_id?;
+
+    let story_manager = unsafe { (api.il2cpp_get_singleton_like_instance)(class as *mut c_void) };
+    if story_manager.is_null() {
+        return None;
+    }
+
+    runtime
+        .invoke_i32(api, getter, story_manager, "StoryManager.get_StoryId")
+        .ok()
+}
+
+// The sticky TempData story pointers: (extra current model, event current model).
+// The extra field is typed as IStoryDataStoryModel, so an event story played
+// from the Extra menu puts the same object in both fields.
+fn story_temp_models(api: &HachimiApi) -> Option<(*mut c_void, *mut c_void)> {
+    let runtime = RUNTIME.get()?;
+    let content = runtime.screen_content.as_ref()?;
     let get_field_value = api.il2cpp_get_field_value?;
 
     let temp_data = unsafe {
-        (api.il2cpp_get_singleton_like_instance)(extras.temp_data_class as *mut c_void)
+        (api.il2cpp_get_singleton_like_instance)(content.temp_data_class as *mut c_void)
     };
     if temp_data.is_null() {
         return None;
     }
 
-    let mut extra_temp: *mut c_void = ptr::null_mut();
-    unsafe {
-        get_field_value(
-            temp_data,
-            extras.story_extra_data_field as *mut c_void,
-            (&mut extra_temp as *mut *mut c_void).cast::<c_void>(),
-        );
-    }
-    if extra_temp.is_null() {
+    let read_pointer = |parent: *mut c_void, field: usize| -> *mut c_void {
+        let mut value: *mut c_void = ptr::null_mut();
+        unsafe {
+            get_field_value(
+                parent,
+                field as *mut c_void,
+                (&mut value as *mut *mut c_void).cast::<c_void>(),
+            );
+        }
+        value
+    };
+
+    let extra_temp = read_pointer(temp_data, content.story_extra_temp_data_field?);
+    let event_temp = read_pointer(temp_data, content.story_event_temp_data_field);
+    let extra_model = if extra_temp.is_null() {
+        ptr::null_mut()
+    } else {
+        read_pointer(extra_temp, content.current_extra_story_data_field?)
+    };
+    let event_model = if event_temp.is_null() {
+        ptr::null_mut()
+    } else {
+        read_pointer(event_temp, content.current_story_event_story_field)
+    };
+
+    Some((extra_model, event_model))
+}
+
+// Playback title for Extra / Story Event stories. Both TempData pointers are
+// sticky, so StoryManager.StoryId decides whether anything is playing at all;
+// the pointers only decide which story type it is.
+fn story_playback_state(api: &HachimiApi) -> Option<String> {
+    let Some((extra_model, event_model)) = story_temp_models(api) else {
+        // Extra lookups unavailable: keep the previous event-only behaviour.
+        return fetch_event_story_playback_state(api);
+    };
+
+    if current_story_id(api) == Some(0) {
         return None;
     }
 
-    // CurrentMasterStoryData is interface-typed; its concrete object exposes
-    // get_Title() directly.
+    // An extra model that is not the event row itself means the Anniversary
+    // chain owns the playback; the event row is the same object when an event
+    // story was started from the Extra menu.
+    if !extra_model.is_null() && extra_model != event_model {
+        if let Some(state) = fetch_extra_story_state(api) {
+            return Some(state);
+        }
+    }
+    if !event_model.is_null() {
+        if let Some(state) = fetch_event_story_playback_state(api) {
+            return Some(state);
+        }
+    }
+    None
+}
+
+// TODO(diagnostic): remove once the extra/event discriminator is confirmed in
+// game. One line per distinct story-context tuple.
+fn probe_story_context(api: &HachimiApi, view_id: i32) {
+    let Some(runtime) = RUNTIME.get() else {
+        return;
+    };
+    let Some(content) = runtime.screen_content.as_ref() else {
+        return;
+    };
+    let Some(get_field_value) = api.il2cpp_get_field_value else {
+        return;
+    };
+    let Some((extra_model, event_model)) = story_temp_models(api) else {
+        return;
+    };
+
+    let ids = |model: *mut c_void, record: Option<usize>, story: Option<usize>| -> (i32, i32) {
+        if model.is_null() {
+            return (-1, -1);
+        }
+        (
+            record
+                .map(|field| read_field_i32(get_field_value, model, field))
+                .unwrap_or(-1),
+            story
+                .map(|field| read_field_i32(get_field_value, model, field))
+                .unwrap_or(-1),
+        )
+    };
+
+    let (extra_record, extra_story) = ids(
+        extra_model,
+        content.story_extra_record_id_field,
+        content.story_extra_story_id1_field,
+    );
+    let (event_record, event_story) = ids(
+        event_model,
+        content.story_event_record_id_field,
+        content.story_event_story_id1_field,
+    );
+    let story_id = current_story_id(api).unwrap_or(-1);
+
+    let key = (view_id, story_id, extra_record, event_record);
+    let Ok(mut last) = LAST_STORY_PROBE.lock() else {
+        return;
+    };
+    if *last == Some(key) {
+        return;
+    }
+    *last = Some(key);
+
+    let extra_screen = if view_id == 3400 {
+        extra_story_screen(api)
+            .map(|(screen_type, category)| format!("{screen_type}/{category}"))
+            .unwrap_or_else(|| "-".to_owned())
+    } else {
+        // Only ViewId 3400 is guaranteed to hold the EpisodeExtra controller;
+        // reading its _model anywhere else would be a foreign-object read.
+        "-".to_owned()
+    };
+
+    hachimi::log_info(format!(
+        "StoryProbe: view={view_id} story_id={story_id} extra=(id={extra_record} sid={extra_story}) event=(id={event_record} sid={event_story}) extra_screen={extra_screen}"
+    ));
+}
+
+// Story Event playback state: "{EventName} Episode {n} | {EpisodeTitle}".
+fn fetch_event_story_playback_state(api: &HachimiApi) -> Option<String> {
+    let runtime = RUNTIME.get()?;
+    let content = runtime.screen_content.as_ref()?;
+    let get_field_value = api.il2cpp_get_field_value?;
+
+    let temp_data = unsafe {
+        (api.il2cpp_get_singleton_like_instance)(content.temp_data_class as *mut c_void)
+    };
+    if temp_data.is_null() {
+        return None;
+    }
+
+    let mut event_temp: *mut c_void = ptr::null_mut();
+    unsafe {
+        get_field_value(
+            temp_data,
+            content.story_event_temp_data_field as *mut c_void,
+            (&mut event_temp as *mut *mut c_void).cast::<c_void>(),
+        );
+    }
+    if event_temp.is_null() {
+        return None;
+    }
+
     let mut current_story: *mut c_void = ptr::null_mut();
     unsafe {
         get_field_value(
-            extra_temp,
-            extras.current_extra_story_data_field as *mut c_void,
+            event_temp,
+            content.current_story_event_story_field as *mut c_void,
             (&mut current_story as *mut *mut c_void).cast::<c_void>(),
         );
     }
@@ -2587,22 +3088,176 @@ fn fetch_extra_story_title(api: &HachimiApi) -> Option<String> {
         return None;
     }
 
-    let title_object = runtime.invoke_object(
-        extras.extra_story_title_getter,
+    let story_event_id = content
+        .story_event_id_field
+        .map(|field| read_field_i32(get_field_value, current_story, field))
+        .unwrap_or(0);
+    let episode_index = content
+        .story_event_episode_index_field
+        .map(|field| read_field_i32(get_field_value, current_story, field))
+        .unwrap_or(0);
+
+    let series = if story_event_id > 0 {
+        let mut id_argument = story_event_id;
+        let mut params = [(&mut id_argument as *mut i32).cast::<c_void>()];
+        runtime
+            .invoke(
+                content.get_event_name,
+                ptr::null_mut(),
+                &mut params,
+                "StoryEventUtil.GetEventName",
+            )
+            .ok()
+            .filter(|value| !value.is_null())
+            .and_then(|value| {
+                il2cpp_string_to_rust(api, value, "story event name").ok()
+            })
+    } else {
+        None
+    };
+
+    let title = read_invoked_string(
+        runtime,
+        api,
+        content.get_story_event_story_title,
         current_story,
-        &mut [],
-        "MasterStoryExtraStoryData.StoryExtraStoryData.get_Title",
-    ).ok()?;
-    if title_object.is_null() {
+        "MasterStoryEventStoryData.StoryEventStoryData.get_Title",
+    );
+
+    compose_story_state(series, Some(episode_index), title)
+}
+
+// Extra Story playback state: "{ExtraName} Episode {n} | {EpisodeTitle}".
+fn fetch_extra_story_state(api: &HachimiApi) -> Option<String> {
+    let runtime = RUNTIME.get()?;
+    let content = runtime.screen_content.as_ref()?;
+    let get_field_value = api.il2cpp_get_field_value?;
+
+    let temp_data = unsafe {
+        (api.il2cpp_get_singleton_like_instance)(content.temp_data_class as *mut c_void)
+    };
+    if temp_data.is_null() {
         return None;
     }
 
-    let title = il2cpp_string_to_rust(api, title_object, OP).ok()?;
-    if title.trim().is_empty() {
-        None
-    } else {
-        Some(title)
+    let story_extra_field = content.story_extra_temp_data_field?;
+    let mut extra_temp: *mut c_void = ptr::null_mut();
+    unsafe {
+        get_field_value(
+            temp_data,
+            story_extra_field as *mut c_void,
+            (&mut extra_temp as *mut *mut c_void).cast::<c_void>(),
+        );
     }
+    if extra_temp.is_null() {
+        return None;
+    }
+
+    let current_field = content.current_extra_story_data_field?;
+    let mut current_story: *mut c_void = ptr::null_mut();
+    unsafe {
+        get_field_value(
+            extra_temp,
+            current_field as *mut c_void,
+            (&mut current_story as *mut *mut c_void).cast::<c_void>(),
+        );
+    }
+    if current_story.is_null() {
+        return None;
+    }
+
+    let story_extra_id = content
+        .story_extra_id_field
+        .map(|field| read_field_i32(get_field_value, current_story, field))
+        .unwrap_or(0);
+    let episode_index = content
+        .story_extra_episode_index_field
+        .map(|field| read_field_i32(get_field_value, current_story, field))
+        .unwrap_or(0);
+
+    let read_series = |model: *mut c_void| -> Option<String> {
+        let getter = content.get_story_model_title?;
+        let mut id_argument = story_extra_id;
+        let mut params = [(&mut id_argument as *mut i32).cast::<c_void>()];
+        runtime
+            .invoke(
+                getter,
+                model,
+                &mut params,
+                "WorkExtraStoryData.StoryModelBase.GetStoryTitle",
+            )
+            .ok()
+            .filter(|value| !value.is_null())
+            .and_then(|value| il2cpp_string_to_rust(api, value, "extra story series name").ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+
+    let series = if story_extra_id > 0 {
+        let direct_model = content.wowk_extra_model_field.and_then(|field| {
+            let mut model: *mut c_void = ptr::null_mut();
+            unsafe {
+                get_field_value(
+                    extra_temp,
+                    field as *mut c_void,
+                    (&mut model as *mut *mut c_void).cast::<c_void>(),
+                );
+            }
+            (!model.is_null()).then_some(model)
+        });
+
+        direct_model
+            .and_then(|model| read_series(model))
+            .or_else(|| {
+                let get_data = content.get_extra_story_data?;
+                let get_model = content.get_extra_model?;
+                let work_data_manager = unsafe {
+                    (api.il2cpp_get_singleton_like_instance)(
+                        content.work_data_manager_class as *mut c_void,
+                    )
+                };
+                if work_data_manager.is_null() {
+                    return None;
+                }
+                let extra_story_data = runtime
+                    .invoke_object(
+                        get_data,
+                        work_data_manager,
+                        &mut [],
+                        "WorkDataManager.get_ExtraStoryData",
+                    )
+                    .ok()?;
+                if extra_story_data.is_null() {
+                    return None;
+                }
+                let model = runtime
+                    .invoke_object(
+                        get_model,
+                        extra_story_data,
+                        &mut [],
+                        "WorkExtraStoryData.get_ExtraModel",
+                    )
+                    .ok()?;
+                if model.is_null() {
+                    return None;
+                }
+                read_series(model)
+            })
+    } else {
+        None
+    };
+
+    let title = content.get_story_extra_story_title.and_then(|getter| {
+        read_invoked_string(
+            runtime,
+            api,
+            getter,
+            current_story,
+            "MasterStoryExtraStoryData.StoryExtraStoryData.get_Title",
+        )
+    });
+
+    compose_story_state(series, Some(episode_index), title)
 }
 
 fn fetch_circle_name(api: &HachimiApi) -> Option<String> {
@@ -2864,5 +3519,72 @@ fn require_field(
         Err(format!("IL2CPP field is unavailable: {display_name}"))
     } else {
         Ok(field as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compose_story_state, with_story_title};
+
+    #[test]
+    fn story_title_is_appended() {
+        assert_eq!(
+            with_story_title("Chapter 5 Episode 12".to_owned(), Some("Come What May".to_owned())),
+            "Chapter 5 Episode 12 | Come What May"
+        );
+        assert_eq!(
+            with_story_title("Special Week Episode 7".to_owned(), Some("Food for Thought".to_owned())),
+            "Special Week Episode 7 | Food for Thought"
+        );
+    }
+
+    #[test]
+    fn missing_story_title_keeps_base() {
+        assert_eq!(
+            with_story_title("Chapter 5 Episode 12".to_owned(), None),
+            "Chapter 5 Episode 12"
+        );
+    }
+
+    #[test]
+    fn event_story_state_matches_requested_format() {
+        assert_eq!(
+            compose_story_state(
+                Some("Happy New Future".to_owned()),
+                Some(8),
+                Some("Sentimental Sunrise".to_owned()),
+            ),
+            Some("Happy New Future Episode 8 | Sentimental Sunrise".to_owned())
+        );
+    }
+
+    #[test]
+    fn extra_story_state_matches_requested_format() {
+        assert_eq!(
+            compose_story_state(
+                Some("1st Anniversary".to_owned()),
+                Some(3),
+                Some("Set Into Motion".to_owned()),
+            ),
+            Some("1st Anniversary Episode 3 | Set Into Motion".to_owned())
+        );
+    }
+
+    #[test]
+    fn story_state_falls_back_when_series_is_missing() {
+        assert_eq!(
+            compose_story_state(None, Some(8), Some("Sentimental Sunrise".to_owned())),
+            Some("Episode 8 | Sentimental Sunrise".to_owned())
+        );
+        assert_eq!(
+            compose_story_state(Some("  ".to_owned()), Some(3), None),
+            Some("Episode 3".to_owned())
+        );
+    }
+
+    #[test]
+    fn story_state_is_none_when_everything_is_missing() {
+        assert_eq!(compose_story_state(None, None, None), None);
+        assert_eq!(compose_story_state(Some("".to_owned()), Some(0), Some("".to_owned())), None);
     }
 }

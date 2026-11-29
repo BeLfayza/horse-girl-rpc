@@ -4,21 +4,20 @@ A Hachimi plugin that shows your live Umamusume career and current state in Disc
 
 ## Preview
 
-**Da Wei**
+**Da WEI, Also works with Alt Costume.<br>
+Energy, Mood, & Shop Menu (1.2.1 onward).**
 
-![Original Costume](preview/costume.png)
+<img src="preview/costume.png" alt="Original Costume" width="100%" />
+<img src="preview/altcos.png" alt="Alt Costume" width="100%" />
+<img src="preview/careershop.png" alt="Career Shop" width="100%" />
 
-**Also works with Alt Costume**
+**Reading Story detection (1.2.0 onward).<br>
+Extra Story detection & Story Title (1.2.3 onward).**
 
-![Alt Costume](preview/altcos.png)
+<img src="preview/story.png" alt="Story" width="100%" />
+<img src="preview/storytitle.png" alt="Story Title" width="100%" />
+<img src="preview/storydetails.png" alt="Story Details" width="100%" />
 
-**Reading Story (1.2.0)**
-
-![Story](preview/story.png)
-
-**Energy, Mood, & Shop Menu (1.1.0 & 1.2.1)**
-
-![Career Shop](preview/careershop.png)
 
 ## Features
 
