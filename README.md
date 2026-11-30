@@ -32,14 +32,10 @@ Extra Story detection & Story Title (1.2.3 onward).**
 **Outside career**
 
 - Activity title is always `Umamusume`, so the game's own Rich Presence never takes over the slot (1.2.0)
-- Current screen in the activity details: Home, Scouting, Reading Story, Club, Team Trials, Champions Meeting, Character Gallery, Events, Daily/Legend Race, Room Match, Practice Race, and more (1.2.0)
+- Current screen in the activity details: Home, Scouting, Reading Story, Club, Team Trials, Champions Meeting, Events, Daily/Legend Race, and more (1.2.0)
 - Extra screen state when the game exposes it (1.2.0):
   - Story: chapter/episode, character story, or event story title
-  - Events: event name, playback title, or event points
-  - Champions Meeting: league and current round W-L
-  - Team Trials: live rank and promotion points
-  - Club: club name
-  - Gallery: character and card being viewed
+  - Events: event name, playback title
   - Extra Story: episode title
 - Training stats only show during an active career and never go stale on other screens (1.2.0)
 - Trainer Name beside screen details, example: Torena | In Home Screen (1.2.2)
@@ -53,7 +49,7 @@ Idk if it works on **Japanese Steam/DMM** tho, also idk if it can display Traine
 
 ## Installation
 
-1. Build or download from [Releases](https://github.com/BeLfayza/horse-girl-rpc/releases).
+1. Download from [Releases](https://github.com/BeLfayza/horse-girl-rpc/releases).
 2. Copy it to the game's `hachimi` directory, for example:
 
    ```text
@@ -71,14 +67,14 @@ Idk if it works on **Japanese Steam/DMM** tho, also idk if it can display Traine
    ```
 
 4. Restart the game with Discord running.
+<!--
 
 ## Build
-
 ```powershell
 cargo check
 cargo build --release
 ```
-
+-->
 ## Credits
 
 - [Umapyoi API](https://umapyoi.net/) — character and outfit metadata used to verify card/icon mappings.
